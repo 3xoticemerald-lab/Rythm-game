@@ -1,0 +1,446 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Rhythmic Game — Demo</title>
+<style>
+  :root {
+    --bg: #0f1724;
+    --panel: #111827;
+    --accent: #7dd3fc;
+    --good: #34d399;
+    --bad: #fb7185;
+    --muted: #94a3b8;
+  }
+  html,body{height:100%;margin:0;font-family:Inter,ui-sans-serif,system-ui,Segoe UI,Roboto,"Helvetica Neue",Arial;}
+  body{background:linear-gradient(180deg,#071026 0%,var(--bg) 100%);color:#e6eef6;display:flex;align-items:center;justify-content:center;padding:20px;}
+  .container{width:960px;max-width:96vw;background:linear-gradient(180deg, rgba(255,255,255,0.03), rgba(255,255,255,0.01));border-radius:12px;padding:18px;box-shadow:0 8px 30px rgba(2,6,23,0.6);}
+  header{display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;}
+  h1{font-size:20px;margin:0}
+  .controls{display:flex;gap:10px;align-items:center;}
+  .btn{background:var(--accent);color:#022029;padding:8px 12px;border-radius:8px;border:none;cursor:pointer;font-weight:600}
+  .small{background:transparent;border:1px solid rgba(255,255,255,0.06);padding:6px 8px;border-radius:8px;color:var(--muted);cursor:default}
+  .row{display:flex;gap:12px;margin-top:12px;}
+  .left{flex:1}
+  .right{width:320px}
+  canvas{background:linear-gradient(0deg, rgba(255,255,255,0.02), rgba(255,255,255,0.01));border-radius:8px;display:block;width:100%;height:480px}
+  .panel{background:rgba(0,0,0,0.14);padding:12px;border-radius:10px}
+  label{font-size:13px;color:var(--muted);display:block;margin-bottom:6px}
+  input[type=range]{width:160px}
+  .stats{display:flex;flex-direction:column;gap:8px}
+  .stat{display:flex;justify-content:space-between;color:var(--muted);font-size:14px}
+  .big{font-size:18px;color:#f8fafc;font-weight:700}
+  .legend{margin-top:8px;color:var(--muted);font-size:13px}
+  .feedback{font-size:20px;height:24px;text-align:center;margin-top:6px}
+  .instructions{font-size:13px;color:var(--muted);margin-top:8px}
+</style>
+</head>
+<body>
+<div class="container">
+  <header>
+    <h1>Rhythmic Game — Demo</h1>
+    <div class="controls">
+      <button id="startBtn" class="btn">Start</button>
+      <button id="stopBtn" class="btn" style="background:#ef4444">Stop</button>
+      <div class="small">Keys: D F J K (lanes 0–3)</div>
+    </div>
+  </header>
+
+  <div class="row">
+    <div class="left">
+      <canvas id="gameCanvas" width="800" height="480"></canvas>
+      <div class="panel" style="margin-top:8px;display:flex;justify-content:space-between;align-items:center;">
+        <div>
+          <label for="bpm">BPM: <span id="bpmDisplay">120</span></label>
+          <input id="bpm" type="range" min="60" max="200" value="120" />
+        </div>
+        <div style="text-align:right">
+          <div class="legend">Hit when note crosses the line</div>
+          <div class="instructions">Good: within 120ms, Perfect: 60ms, Miss otherwise</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="right">
+      <div class="panel">
+        <div class="stats">
+          <div class="stat"><span>Score</span><span class="big" id="score">0</span></div>
+          <div class="stat"><span>Combo</span><span class="big" id="combo">0</span></div>
+          <div class="stat"><span>Accuracy</span><span class="big" id="accuracy">0%</span></div>
+          <div class="stat"><span>Notes</span><span id="notesCount">0</span></div>
+        </div>
+        <div class="feedback" id="feedback"></div>
+      </div>
+
+      <div class="panel" style="margin-top:12px">
+        <label>Simple Beatmap (example)</label>
+        <pre id="beatmapPreview" style="font-size:13px;color:var(--muted);white-space:pre-wrap;"></pre>
+        <div style="margin-top:8px;display:flex;gap:8px">
+          <button id="loadExample" class="btn" style="background:#60a5fa">Load Example</button>
+          <button id="clearMap" class="btn" style="background:#f97316">Clear Map</button>
+        </div>
+      </div>
+
+    </div>
+  </div>
+</div>
+
+<script>
+/*
+  Rhythmic Game (single file)
+  - 4 lanes (D F J K)
+  - Falling notes that must be hit at the hit line
+  - Scheduling uses AudioContext time for consistent timing
+  - Basic scoring & accuracy
+*/
+
+/* ---------- CONFIG ---------- */
+const LANES = 4;
+const LANE_KEYS = ['d','f','j','k']; // lower-case
+const HIT_LINE_Y = 400; // pixels from top
+const NOTE_SPEED = 240; // pixels per second at base (scale with BPM)
+const NOTE_RADIUS = 18;
+const PERFECT_WINDOW = 0.060; // seconds
+const GOOD_WINDOW = 0.120; // seconds
+const MISS_WINDOW = 0.25; // beyond this it's auto-missed
+const SCHEDULE_AHEAD = 0.5; // seconds to schedule audio/notes ahead
+const LOOKAHEAD = 25; // ms for requestAnimationFrame-esque scheduler
+/* ---------------------------- */
+
+const canvas = document.getElementById('gameCanvas');
+const ctx = canvas.getContext('2d', { alpha: false });
+const startBtn = document.getElementById('startBtn');
+const stopBtn = document.getElementById('stopBtn');
+const bpmSlider = document.getElementById('bpm');
+const bpmDisplay = document.getElementById('bpmDisplay');
+const scoreEl = document.getElementById('score');
+const comboEl = document.getElementById('combo');
+const accEl = document.getElementById('accuracy');
+const notesCountEl = document.getElementById('notesCount');
+const feedbackEl = document.getElementById('feedback');
+const beatmapPreview = document.getElementById('beatmapPreview');
+const loadExampleBtn = document.getElementById('loadExample');
+const clearMapBtn = document.getElementById('clearMap');
+
+let audioCtx = null;
+let isPlaying = false;
+let startTime = 0;        // audioContext time when song started
+let schedulerTimerId = null;
+let lastNoteIndex = 0;    // next note index to schedule
+let notes = [];           // array of scheduled notes {time, lane, hit:false, scheduled:boolean}
+let visibleNotes = [];    // for rendering (mirror of notes)
+let score = 0, combo = 0, hits = 0, totalNotes = 0, totalHitWindow = 0;
+
+/* Example beatmap: list of {time (s), lane (0..3)} 
+   You can modify or generate programmatically. */
+let exampleBeatmap = [
+  // 4/4 pattern, one measure = 2 seconds at 120 BPM (quarter note = 0.5s)
+  // We'll create a little pattern
+];
+function generateSimplePattern(bpm, measures=8){
+  const q = 60/bpm; // quarter note length
+  const map = [];
+  // fill a simple pattern
+  for(let m=0;m<measures;m++){
+    const base = m*4*q;
+    map.push({time: base + 0*q, lane: 0});
+    map.push({time: base + 1*q, lane: 1});
+    map.push({time: base + 2*q, lane: 2});
+    map.push({time: base + 3*q, lane: 3});
+    // a few extra offbeats
+    map.push({time: base + 0.5*q, lane: 1});
+    map.push({time: base + 2.5*q, lane: 2});
+  }
+  return map;
+}
+
+/* ---------- Audio helpers (simple click) ---------- */
+function ensureAudio(){
+  if(!audioCtx){
+    audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  }
+}
+function playClickAt(time, frequency=1000, duration=0.04){
+  // simple percussive click using oscillator + gain envelope
+  const o = audioCtx.createOscillator();
+  const g = audioCtx.createGain();
+  o.type = 'sine';
+  o.frequency.value = frequency;
+  o.connect(g);
+  g.connect(audioCtx.destination);
+  g.gain.value = 0;
+  const attack = 0.002;
+  g.gain.setValueAtTime(0, time);
+  g.gain.linearRampToValueAtTime(0.9, time + attack);
+  g.gain.exponentialRampToValueAtTime(0.001, time + duration);
+  o.start(time);
+  o.stop(time + duration + 0.01);
+}
+
+/* ---------- Game loop + scheduling ---------- */
+let lastRenderTime = 0;
+function scheduleNotes(){
+  if(!isPlaying) return;
+  const current = audioCtx.currentTime - startTime;
+  // schedule audio clicks and mark scheduled notes
+  while(lastNoteIndex < notes.length && notes[lastNoteIndex].time <= current + SCHEDULE_AHEAD){
+    const n = notes[lastNoteIndex];
+    if(!n.scheduled){
+      // schedule a click exactly at note time
+      playClickAt(startTime + n.time, 900 - n.lane*80, 0.03);
+      n.scheduled = true;
+    }
+    lastNoteIndex++;
+  }
+}
+function gameScheduler(){
+  scheduleNotes();
+  schedulerTimerId = setTimeout(gameScheduler, LOOKAHEAD);
+}
+function startGame(){
+  ensureAudio();
+  // reset stats
+  score = 0; combo = 0; hits = 0; totalHitWindow = 0;
+  totalNotes = notes.length;
+  scoreEl.textContent = score;
+  comboEl.textContent = combo;
+  accEl.textContent = '0%';
+  notesCountEl.textContent = totalNotes;
+  feedbackEl.textContent = '';
+  // start audio clock
+  startTime = audioCtx.currentTime + 0.05; // small scheduling offset
+  lastNoteIndex = 0;
+  isPlaying = true;
+  // start scheduler
+  gameScheduler();
+  // start render loop
+  lastRenderTime = performance.now();
+  requestAnimationFrame(renderLoop);
+}
+function stopGame(){
+  isPlaying = false;
+  if(schedulerTimerId) {
+    clearTimeout(schedulerTimerId);
+    schedulerTimerId = null;
+  }
+}
+
+/* ---------- Rendering ---------- */
+function drawRoundedRect(x,y,w,h,r){
+  ctx.beginPath();
+  ctx.moveTo(x+r,y);
+  ctx.arcTo(x+w,y,x+w,y+h,r);
+  ctx.arcTo(x+w,y+h,x,y+h,r);
+  ctx.arcTo(x,y+h,x,y,r);
+  ctx.arcTo(x,y,x+w,y,r);
+  ctx.closePath();
+  ctx.fill();
+}
+function renderLoop(now){
+  // clear
+  ctx.fillStyle = '#061226';
+  ctx.fillRect(0,0,canvas.width,canvas.height);
+
+  // background lanes
+  const laneW = canvas.width / LANES;
+  for(let i=0;i<LANES;i++){
+    const x = i*laneW;
+    ctx.fillStyle = (i%2===0)?'rgba(255,255,255,0.02)':'rgba(255,255,255,0.01)';
+    drawRoundedRect(x+6, 12, laneW-12, canvas.height - 24, 8);
+    // key label
+    ctx.fillStyle = 'rgba(255,255,255,0.06)';
+    ctx.font = '600 18px Inter, Arial';
+    ctx.textAlign = 'center';
+    ctx.fillText(LANE_KEYS[i].toUpperCase(), x + laneW/2, canvas.height - 18);
+  }
+
+  // hit line
+  ctx.strokeStyle = 'rgba(255,255,255,0.12)';
+  ctx.lineWidth = 3;
+  ctx.beginPath();
+  ctx.moveTo(4, HIT_LINE_Y);
+  ctx.lineTo(canvas.width-4, HIT_LINE_Y);
+  ctx.stroke();
+
+  // draw notes
+  const currentTime = isPlaying && audioCtx ? (audioCtx.currentTime - startTime) : 0;
+  // copy notes to visibleNotes for rendering convenience
+  visibleNotes = notes.filter(n => !n.hit && n.time >= currentTime - 1 && n.time <= currentTime + 6);
+  visibleNotes.forEach(n=>{
+    const laneW = canvas.width / LANES;
+    const x = n.lane*laneW + laneW/2;
+    // compute y: notes fall so that at time === currentTime they are at some position relative to HIT_LINE_Y
+    // Use note travel formula: distance = (note.time - currentTime) * speedFactor -> y = HIT_LINE_Y - distance
+    // We need to map seconds -> pixels; choose base speed from NOTE_SPEED scaled by bpm (so bpm faster = notes fall faster)
+    const speed = NOTE_SPEED * (bpmSlider.value / 120); // pixels/sec
+    const secsUntil = n.time - currentTime;
+    const y = HIT_LINE_Y - secsUntil * speed;
+    // draw note circle
+    if(y > -40 && y < canvas.height + 40){
+      ctx.beginPath();
+      const grad = ctx.createRadialGradient(x-6, y-6, 2, x, y, 40);
+      grad.addColorStop(0, `rgba(255,255,255,0.95)`);
+      grad.addColorStop(1, `rgba(0,0,0,0.2)`);
+      ctx.fillStyle = grad;
+      ctx.arc(x, y, NOTE_RADIUS, 0, Math.PI*2);
+      ctx.fill();
+      // inner color by lane
+      ctx.fillStyle = ['#ef4444','#f59e0b','#10b981','#60a5fa'][n.lane];
+      ctx.beginPath();
+      ctx.arc(x, y, NOTE_RADIUS-6, 0, Math.PI*2);
+      ctx.fill();
+    }
+  });
+
+  // HUD
+  ctx.fillStyle = '#cbd5e1';
+  ctx.font = '600 14px Inter';
+  ctx.textAlign = 'left';
+  ctx.fillText(`Score: ${score}`, 8, 20);
+  ctx.fillText(`Combo: ${combo}`, 8, 40);
+  ctx.fillText(`Accuracy: ${accEl.textContent}`, 8, 60);
+
+  if(isPlaying){
+    requestAnimationFrame(renderLoop);
+  }
+}
+
+/* ---------- Input & Hit detection ---------- */
+function handleHit(lane){
+  if(!isPlaying) return;
+  const now = audioCtx.currentTime - startTime;
+  // find nearest note in that lane that is not hit
+  const laneNotes = notes.filter(n=>!n.hit && n.lane===lane);
+  if(laneNotes.length === 0){
+    registerMiss();
+    return;
+  }
+  // find note with minimal abs(time - now)
+  laneNotes.sort((a,b)=>Math.abs(a.time-now) - Math.abs(b.time-now));
+  const n = laneNotes[0];
+  const delta = Math.abs(n.time - now); // seconds
+  if(delta <= PERFECT_WINDOW){
+    registerHit('Perfect', 300, delta);
+    n.hit = true;
+  } else if(delta <= GOOD_WINDOW){
+    registerHit('Good', 150, delta);
+    n.hit = true;
+  } else if(delta <= MISS_WINDOW){
+    registerHit('Bad', 50, delta);
+    n.hit = true;
+  } else {
+    // too early/late -> miss
+    registerMiss();
+  }
+}
+
+function registerHit(kind, amount, delta){
+  score += amount + Math.floor(combo * 0.1 * amount);
+  combo += 1;
+  hits += 1;
+  totalHitWindow += delta;
+  scoreEl.textContent = score;
+  comboEl.textContent = combo;
+  const accuracy = Math.round(((totalHitWindow===0)?100: (100 - (totalHitWindow / (hits) * 100 / GOOD_WINDOW))) * 100) / 100;
+  accEl.textContent = `${Math.max(0,accuracy).toFixed(2)}%`;
+  feedbackEl.textContent = kind;
+  feedbackEl.style.color = (kind==='Perfect') ? '#fef3c7' : ((kind==='Good')? '#bbf7d0' : '#fecaca');
+  // small visual/audio effect
+  playClickAt(audioCtx.currentTime, 1400 - delta*2000, 0.02);
+}
+
+function registerMiss(){
+  combo = 0;
+  feedbackEl.textContent = 'Miss';
+  feedbackEl.style.color = '#fb7185';
+  comboEl.textContent = combo;
+  // slight penalty
+  score = Math.max(0, score - 10);
+  scoreEl.textContent = score;
+}
+
+/* Auto-miss notes that have passed MISS_WINDOW */
+function autoMissPassedNotes(){
+  if(!isPlaying) return;
+  const now = audioCtx.currentTime - startTime;
+  notes.forEach(n=>{
+    if(!n.hit && n.time < now - MISS_WINDOW){
+      n.hit = true; // mark missed
+      combo = 0;
+      comboEl.textContent = combo;
+    }
+  });
+}
+
+/* ---------- Event listeners ---------- */
+document.addEventListener('keydown', (e)=>{
+  if(e.repeat) return;
+  const k = e.key.toLowerCase();
+  const lane = LANE_KEYS.indexOf(k);
+  if(lane !== -1){
+    // visual feedback
+    // tiny click & hit detection
+    if(!audioCtx) ensureAudio();
+    handleHit(lane);
+  }
+  if(k === ' '){
+    // space = start/stop toggle
+    if(!isPlaying) startGame(); else stopGame();
+  }
+});
+
+startBtn.addEventListener('click', ()=>{
+  if(!audioCtx) ensureAudio();
+  // If no notes loaded, load example
+  if(notes.length === 0) loadExample();
+  startGame();
+});
+stopBtn.addEventListener('click', stopGame);
+
+bpmSlider.addEventListener('input', ()=>{
+  bpmDisplay.textContent = bpmSlider.value;
+  // regenerate preview beatmap display if it's the example map
+  updateBeatmapPreview();
+});
+
+/* some UI helpers */
+function updateBeatmapPreview(){
+  beatmapPreview.textContent = JSON.stringify(notes.map(n=>({t: n.time.toFixed(3), lane: n.lane})), null, 2);
+}
+
+/* Example map loader & clearing */
+function loadExample(){
+  const bpm = Number(bpmSlider.value);
+  const map = generateSimplePattern(bpm, 8);
+  // set notes array
+  notes = map.map(n=>({time: n.time, lane: n.lane, hit:false, scheduled:false}));
+  updateBeatmapPreview();
+  totalNotes = notes.length;
+  notesCountEl.textContent = totalNotes;
+}
+function clearMap(){
+  notes = [];
+  updateBeatmapPreview();
+  notesCountEl.textContent = 0;
+}
+loadExampleBtn.addEventListener('click', ()=>{
+  loadExample();
+});
+clearMapBtn.addEventListener('click', clearMap);
+
+/* heartbeat for autos */
+setInterval(()=>{
+  if(isPlaying && audioCtx){
+    autoMissPassedNotes();
+  }
+}, 120);
+
+/* Initialize preview */
+bpmDisplay.textContent = bpmSlider.value;
+loadExample();
+updateBeatmapPreview();
+
+</script>
+</body>
+</html>
